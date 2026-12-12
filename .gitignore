@@ -1,0 +1,8 @@
+# Секреты и локальные данные — не загружать в Git
+.env
+max_bot.db
+max_bot.log
+*.log
+__pycache__/
+.venv/
+venv/
