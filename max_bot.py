@@ -265,7 +265,7 @@ async def on_alert_add(chat_id: int, user_id: int) -> None:
         await send(
             chat_id,
             "Оповещения доступны по подписке.\n"
-            f"Тарифы: 7 дней — {PRICE_7D} ₽, 30 дней — {PRICE_30D} ₽, навсегда — {PRICE_FOREVER} ₽.",
+            f"Тарифы: 3 дня — {PRICE_3D} ₽, 7 дней — {PRICE_7D} ₽, 30 дней — {PRICE_30D} ₽.",
             keyboard([[btn("Купить доступ", "buy")], [btn("Назад", "mon:menu")]]),
         )
         return
