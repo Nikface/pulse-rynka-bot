@@ -889,6 +889,26 @@ async def webhook(request: web.Request) -> web.Response:
     return web.Response(text="ok")
 
 
+async def diag_page(request: web.Request) -> web.Response:
+    data = None
+    if YOOKASSA_SHOP_ID and YOOKASSA_SECRET_KEY:
+        data = await yookassa_request("GET", "/me")
+    info = {
+        "version": APP_VERSION,
+        "shop_id_set": bool(YOOKASSA_SHOP_ID),
+        "shop_id": YOOKASSA_SHOP_ID,
+        "secret_set": bool(YOOKASSA_SECRET_KEY),
+        "secret_len": len(YOOKASSA_SECRET_KEY),
+        "secret_has_star": "*" in YOOKASSA_SECRET_KEY,
+        "public_url": PUBLIC_URL,
+        "yookassa_ok": bool(data),
+        "yookassa_account": (data or {}).get("account_id"),
+        "yookassa_test": (data or {}).get("test"),
+        "yookassa_status": (data or {}).get("status"),
+    }
+    return web.json_response(info, dumps=lambda o: json.dumps(o, ensure_ascii=False))
+
+
 async def health(request: web.Request) -> web.Response:
     return web.Response(text=f"ok {APP_VERSION}")
 
@@ -1197,6 +1217,7 @@ def main() -> None:
     app.router.add_post("/webhook", webhook)
     app.router.add_post("/yookassa", yookassa_webhook)
     app.router.add_get("/paid", paid_page)
+    app.router.add_get("/diag", diag_page)
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
     log.info(
