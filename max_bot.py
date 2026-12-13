@@ -9,6 +9,7 @@ import aiohttp
 from aiohttp import web
 from dotenv import load_dotenv
 
+import markets
 import moex
 from monetization import (
     add_alert,
@@ -73,7 +74,7 @@ PRICE_30D = int(os.getenv("PRICE_30D", "499"))
 YOOKASSA_SHOP_ID = os.getenv("YOOKASSA_SHOP_ID", "")
 YOOKASSA_SECRET_KEY = os.getenv("YOOKASSA_SECRET_KEY", "")
 YOOKASSA_API = "https://api.yookassa.ru/v3"
-APP_VERSION = "2026-12-13-f276a2a"
+APP_VERSION = "2026-12-13-markets"
 ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID", "")
 
 DB = init_db()
@@ -120,22 +121,32 @@ def main_menu() -> dict:
 
 def monitor_menu() -> dict:
     return keyboard([
-        [btn("🔻 Падают сегодня", "mon:down")],
-        [btn("🔺 Растут сегодня", "mon:up")],
+        [btn("🌍 Рынки", "mkt:menu")],
+        [btn("🔻 Падают сегодня", "mon:all:down")],
+        [btn("🔺 Растут сегодня", "mon:all:up")],
         [btn("🔔 Мои оповещения", "alert:list")],
         [btn("➕ Добавить оповещение", "alert:add")],
         [btn("Назад", "menu")],
     ])
 
 
-def threshold_menu(direction: str) -> dict:
-    d = direction
-    word = "падение" if d == "down" else "рост"
+def market_menu() -> dict:
     return keyboard([
-        [btn("3%", f"mon:{d}:3"), btn("5%", f"mon:{d}:5")],
-        [btn("10%", f"mon:{d}:10"), btn("20%", f"mon:{d}:20")],
-        [btn("Свой процент", f"mon:{d}:custom")],
+        [btn("💹 Акции Мосбиржи", "mkt:stock")],
+        [btn("🪙 Криптовалюты", "mkt:crypto")],
+        [btn("🥇 Драгоценные металлы", "mkt:metal")],
+        [btn("🌍 Весь рынок", "mkt:all")],
         [btn("Назад", "mon:menu")],
+    ])
+
+
+def threshold_menu(direction: str, market: str = "all") -> dict:
+    d = direction
+    return keyboard([
+        [btn("3%", f"mon:{market}:{d}:3"), btn("5%", f"mon:{market}:{d}:5")],
+        [btn("10%", f"mon:{market}:{d}:10"), btn("20%", f"mon:{market}:{d}:20")],
+        [btn("Свой процент", f"mon:{market}:{d}:custom")],
+        [btn("Назад", "mkt:menu")],
     ])
 
 
@@ -146,7 +157,7 @@ def pricing_text() -> str:
         f"• 7 дней — {PRICE_7D} ₽\n"
         f"• 30 дней — {PRICE_30D} ₽\n\n"
         "Первый раз — 3 дня бесплатно.\n"
-        "Подписка открывает полный список бумаг и оповещения по порогам."
+        "Подписка открывает полный список инструментов и оповещения по порогам."
     )
 
 
@@ -187,33 +198,56 @@ async def get_quotes() -> list[moex.Quote]:
         return []
 
 
+async def get_assets(market: str = "all") -> list[markets.Asset]:
+    global SESSION
+    if SESSION is None or SESSION.closed:
+        SESSION = aiohttp.ClientSession()
+    try:
+        if market == "all":
+            return await markets.fetch_all(SESSION)
+        return await markets.fetch_market(SESSION, market)
+    except Exception as e:
+        log.error("market %s error: %s", market, e)
+        return []
+
+
 async def on_start(chat_id: int, user_id: int, name: str | None) -> None:
     register_user(DB, user_id, None, name)
     await send(
         chat_id,
-        f"Привет{', ' + name if name else ''}! Это «Пульс Рынка» — мониторинг акций Мосбиржи.\n"
-        "Здесь можно смотреть, какие акции Мосбиржи падают или растут сегодня, "
-        "и ставить оповещения по своему порогу.\n\nВыберите действие:",
+        f"Привет{', ' + name if name else ''}! Это «Пульс Рынка» — мониторинг рынка.\n"
+        "Акции Мосбиржи, криптовалюты и драгоценные металлы: смотрите, что падает "
+        "или растёт за сутки, и ставьте оповещения по своему порогу.\n\nВыберите действие:",
         main_menu(),
     )
 
 
-async def on_movers(chat_id: int, user_id: int, direction: str, threshold: float, page: int = 0) -> None:
-    quotes = await get_quotes()
-    if not quotes:
-        await send(chat_id, "Не удалось получить данные Мосбиржи. Попробуйте позже.", monitor_menu())
+async def on_movers(
+    chat_id: int,
+    user_id: int,
+    direction: str,
+    threshold: float,
+    page: int = 0,
+    market: str = "all",
+) -> None:
+    assets = await get_assets(market)
+    market_name = markets.MARKET_NAMES.get(market, "Рынок")
+    if not assets:
+        await send(chat_id, "Не удалось получить данные. Попробуйте позже.", monitor_menu())
         return
 
     paid = any_active_access(DB, user_id)
     limit = 250 if paid else 5
-    picked = moex.movers(quotes, direction, threshold, limit)
-    title = (
-        f"🔻 Упали на {abs(threshold):g}% и сильнее (за сегодня)"
-        if direction == "down"
-        else f"🔺 Выросли на {abs(threshold):g}% и сильнее (за сегодня)"
-    )
+    picked = markets.movers(assets, direction, threshold, limit)
+    word = "Упали" if direction == "down" else "Выросли"
+    arrow = "🔻" if direction == "down" else "🔺"
+    title = f"{arrow} {word} на {abs(threshold):g}% и сильнее · {market_name}"
     if not picked:
-        await send(chat_id, moex.fmt_list([], title, threshold, direction), monitor_menu())
+        await send(
+            chat_id,
+            f"{title}\n\nНет инструментов с таким движением за сутки.",
+            monitor_menu(),
+        )
         return
 
     per_page = 25 if paid else 5
@@ -222,19 +256,19 @@ async def on_movers(chat_id: int, user_id: int, direction: str, threshold: float
     chunk = picked[start:start + per_page]
 
     lines = [title, f"Всего: {total}", ""]
-    lines += [moex.fmt_quote(q) for q in chunk]
+    lines += [markets.fmt_asset(a) for a in chunk]
     if total > start + per_page:
         lines.append("")
         lines.append(f"Показаны {start + 1}–{start + len(chunk)} из {total}")
     if not paid and total >= limit:
         lines.append("\nПолный список — по подписке.")
     lines.append("")
-    lines.append("Данные Мосбиржи, режим TQBR. Не инвестиционная рекомендация.")
+    lines.append("Данные: Мосбиржа, CoinGecko, ЦБ РФ. Не инвестиционная рекомендация.")
 
     btns = []
     if paid and total > start + per_page:
-        btns.append([btn("Дальше", f"monp:{direction}:{threshold:g}:{page + 1}")])
-    btns.append([btn("Назад", "mon:menu")])
+        btns.append([btn("Дальше", f"monp:{market}:{direction}:{threshold:g}:{page + 1}")])
+    btns.append([btn("Назад", "mkt:menu")])
     await send(chat_id, "\n".join(lines), keyboard(btns))
 
 
@@ -249,7 +283,7 @@ async def on_alert_list(chat_id: int, user_id: int) -> None:
         name = "Любая акция" if ticker == "*" else ticker
         if kind == "price":
             word = "ниже" if direction == "below" else "выше"
-            label = f"цена {word} {price_level:.2f} ₽"
+            label = f"цена {word} {price_level:.2f}"
         else:
             label = ("падение" if direction == "down" else "рост") + f" на {threshold:g}%"
         if not active:
@@ -261,7 +295,7 @@ async def on_alert_list(chat_id: int, user_id: int) -> None:
     await send(chat_id, "\n".join(lines), keyboard(btns))
 
 
-async def on_alert_add(chat_id: int, user_id: int) -> None:
+async def on_alert_add(chat_id: int, user_id: int, market: str | None = None) -> None:
     if not any_active_access(DB, user_id):
         await send(
             chat_id,
@@ -270,47 +304,70 @@ async def on_alert_add(chat_id: int, user_id: int) -> None:
             keyboard([[btn("Купить доступ", "buy")], [btn("Назад", "mon:menu")]]),
         )
         return
-    quotes = await get_quotes()
-    if not quotes:
-        await send(chat_id, "Не удалось получить список бумаг. Попробуйте позже.", monitor_menu())
+    if market is None:
+        await send(
+            chat_id,
+            "По какому рынку нужно оповещение?",
+            keyboard([
+                [btn("💹 Акции Мосбиржи", "alertmkt:stock")],
+                [btn("🪙 Криптовалюты", "alertmkt:crypto")],
+                [btn("🥇 Драгоценные металлы", "alertmkt:metal")],
+                [btn("Назад", "mon:menu")],
+            ]),
+        )
         return
-    top = moex.by_turnover(quotes, 30)
-    rows = []
+    assets = await get_assets(market)
+    if not assets:
+        await send(chat_id, "Не удалось получить список инструментов. Попробуйте позже.", monitor_menu())
+        return
+    if market == "stock":
+        top = markets.by_volume(assets, 30)
+        hint = "топ-30 по обороту сегодня"
+    elif market == "crypto":
+        top = assets[:25]
+        hint = "топ-25 по капитализации"
+    else:
+        top = assets
+        hint = "все металлы"
+    rows: list[list[dict]] = []
     pair: list[dict] = []
-    for q in top:
-        pair.append(btn(q.ticker, f"alert:pick:{q.ticker}"))
+    for a in top:
+        pair.append(btn(a.ticker, f"alert:pick:{a.ticker}"))
         if len(pair) == 2:
             rows.append(pair)
             pair = []
     if pair:
         rows.append(pair)
-    rows.append([btn("🔻 Любая акция падает", "alert:any:down")])
-    rows.append([btn("🔺 Любая акция растёт", "alert:any:up")])
+    if market == "stock":
+        rows.append([btn("🔻 Любая акция падает", "alert:any:down")])
+        rows.append([btn("🔺 Любая акция растёт", "alert:any:up")])
     rows.append([btn("Ввести тикер или название", "alert:search")])
     rows.append([btn("Назад", "mon:menu")])
-    await send(chat_id, "Выберите бумагу (топ-30 по обороту сегодня) или оповещение по всему рынку:", keyboard(rows))
+    name = markets.MARKET_NAMES.get(market, "Рынок")
+    await send(chat_id, f"{name}: выберите инструмент ({hint}):", keyboard(rows))
 
 
 async def on_alert_pick(chat_id: int, user_id: int, ticker: str) -> None:
-    quotes = await get_quotes()
-    if not quotes:
-        await send(chat_id, "Не удалось получить данные Мосбиржи. Попробуйте позже.", monitor_menu())
+    assets = await get_assets("all")
+    if not assets:
+        await send(chat_id, "Не удалось получить данные. Попробуйте позже.", monitor_menu())
         return
-    q = moex.find(quotes, ticker)
-    if q is None:
+    a = markets.find(assets, ticker)
+    if a is None:
         await send(
             chat_id,
-            f"Бумаги «{ticker}» на Мосбирже нет — оповещение не создано.\n"
-            "Проверьте тикер или введите название компании.",
+            f"Инструмента «{ticker}» нет ни на Мосбирже, ни в крипте, ни в металлах — "
+            "оповещение не создано.\nПроверьте тикер или введите название.",
             keyboard([[btn("Искать снова", "alert:search")], [btn("Назад", "mon:menu")]]),
         )
         return
-    PENDING[chat_id] = {"kind": "confirm", "ticker": q.ticker, "name": q.name}
+    PENDING[chat_id] = {"kind": "confirm", "ticker": a.ticker, "name": a.name}
     await send(
         chat_id,
-        f"Вы имели в виду эту бумагу?\n\n{q.ticker} — {q.name}\nТекущая цена: {q.last:.2f} ₽ ({moex.fmt_change(q.change)})",
+        f"Вы имели в виду этот инструмент?\n\n{a.ticker} — {a.name} ({markets.MARKET_NAMES.get(a.market, '')})\n"
+        f"Текущая цена: {markets.fmt_price(a)} ({markets.fmt_change(a.change)})",
         keyboard([
-            [btn("Да, эта бумага", f"alert:dirpick:{q.ticker}")],
+            [btn("Да, этот инструмент", f"alert:dirpick:{a.ticker}")],
             [btn("Нет, искать заново", "alert:search")],
             [btn("Назад", "mon:menu")],
         ]),
@@ -360,13 +417,13 @@ async def on_price_save(chat_id: int, user_id: int, ticker: str, direction: str,
     if not any_active_access(DB, user_id):
         await send(chat_id, "Оповещения доступны по подписке.", keyboard([[btn("Купить доступ", "buy")]]))
         return
-    quotes = await get_quotes()
+    quotes = await get_assets("all")
     if not quotes:
-        await send(chat_id, "Не удалось получить данные Мосбиржи. Попробуйте позже.", monitor_menu())
+        await send(chat_id, "Не удалось получить данные рынка. Попробуйте позже.", monitor_menu())
         return
-    q = moex.find(quotes, ticker)
+    q = markets.find(quotes, ticker)
     if q is None:
-        await send(chat_id, f"Бумаги «{ticker}» на Мосбирже нет — оповещение не создано.", monitor_menu())
+        await send(chat_id, f"Инструмента «{ticker}» нет на рынке — оповещение не создано.", monitor_menu())
         return
     if q.last is None:
         await send(chat_id, f"По {ticker} нет текущей цены. Попробуйте позже.", monitor_menu())
@@ -383,8 +440,9 @@ async def on_price_save(chat_id: int, user_id: int, ticker: str, direction: str,
     if hit_now:
         await send(
             chat_id,
-            f"✅ Оповещение создано: {ticker} — цена {word} {level:.2f} ₽.\n"
-            f"Условие уже выполнено: сейчас {q.last:.2f} ₽. Следующее уведомление — при повторном заходе за уровень.",
+            f"✅ Оповещение создано: {ticker} — цена {word} {level:.2f} {q.unit}.\n"
+            f"Условие уже выполнено: сейчас {markets.fmt_price(q)}. "
+            "Следующее уведомление — при повторном заходе за уровень.",
             monitor_menu(),
         )
         mark_alert_sent(DB, alert_id)
@@ -392,8 +450,8 @@ async def on_price_save(chat_id: int, user_id: int, ticker: str, direction: str,
 
     await send(
         chat_id,
-        f"✅ Оповещение создано: {ticker} — цена {word} {level:.2f} ₽.\n"
-        f"Сейчас: {q.last:.2f} ₽. Проверяю раз в минуту в торговую сессию.",
+        f"✅ Оповещение создано: {ticker} — цена {word} {level:.2f} {q.unit}.\n"
+        f"Сейчас: {markets.fmt_price(q)}. Проверяю раз в минуту.",
         monitor_menu(),
     )
 
@@ -403,22 +461,24 @@ async def on_alert_save(chat_id: int, user_id: int, ticker: str, direction: str,
         await send(chat_id, "Оповещения доступны по подписке.", keyboard([[btn("Купить доступ", "buy")]]))
         return
 
-    quotes = await get_quotes()
+    assets = await get_assets("all")
     base_price: float | None = None
+    base_unit = "₽"
 
     if ticker != "*":
-        if not quotes:
-            await send(chat_id, "Не удалось получить данные Мосбиржи. Попробуйте позже.", monitor_menu())
+        if not assets:
+            await send(chat_id, "Не удалось получить данные рынка. Попробуйте позже.", monitor_menu())
             return
-        q = moex.find(quotes, ticker)
-        if q is None:
+        a = markets.find(assets, ticker)
+        if a is None:
             await send(
                 chat_id,
-                f"Бумаги «{ticker}» на Мосбирже нет — оповещение не создано.",
+                f"Инструмента «{ticker}» нет на рынке — оповещение не создано.",
                 keyboard([[btn("Искать снова", "alert:search")], [btn("Назад", "mon:menu")]]),
             )
             return
-        base_price = q.last
+        base_price = a.price
+        base_unit = a.unit
 
     add_alert(DB, user_id, chat_id, ticker, direction, threshold, base_price)
     alert_id = DB.execute(
@@ -427,8 +487,9 @@ async def on_alert_save(chat_id: int, user_id: int, ticker: str, direction: str,
     ).fetchone()[0]
 
     if ticker == "*":
-        if quotes:
-            set_baselines(DB, alert_id, {q.ticker: q.last for q in quotes if q.last})
+        stocks = [a for a in assets if a.market == "stock"]
+        if stocks:
+            set_baselines(DB, alert_id, {a.ticker: a.price for a in stocks if a.price})
         text = (
             f"✅ Оповещение создано: любая акция, {('падение' if direction == 'down' else 'рост')} на {threshold:g}% "
             "от цены на момент настройки.\n"
@@ -437,8 +498,8 @@ async def on_alert_save(chat_id: int, user_id: int, ticker: str, direction: str,
     else:
         text = (
             f"✅ Оповещение создано: {ticker} — {('падение' if direction == 'down' else 'рост')} на {threshold:g}% "
-            f"от {base_price:.2f} ₽ (цена на момент настройки).\n"
-            "Проверяю котировки каждую минуту в течение торговой сессии."
+            f"от {base_price:.2f} {base_unit} (цена на момент настройки).\n"
+            "Проверяю цены каждую минуту."
         )
     await send(chat_id, text, monitor_menu())
 
@@ -659,16 +720,16 @@ async def on_text(chat_id: int, user_id: int, text: str) -> None:
         return
 
     if kind == "search":
-        quotes = await get_quotes()
-        if not quotes:
-            await send(chat_id, "Не удалось получить данные Мосбиржи. Попробуйте позже.", monitor_menu())
+        assets = await get_assets("all")
+        if not assets:
+            await send(chat_id, "Не удалось получить данные рынка. Попробуйте позже.", monitor_menu())
             return
-        found = moex.search(quotes, text)
+        found = markets.search(assets, text)
         if not found:
             await send(
                 chat_id,
                 f"По запросу «{text.strip()}» ничего не найдено.\n"
-                "Введите тикер (SBER, GAZP) или часть названия компании.",
+                "Введите тикер (SBER, BTC, XAU) или часть названия — акции, крипта и металлы.",
                 keyboard([[btn("Искать снова", "alert:search")], [btn("Назад", "mon:menu")]]),
             )
             return
@@ -676,8 +737,8 @@ async def on_text(chat_id: int, user_id: int, text: str) -> None:
             await on_alert_pick(chat_id, user_id, found[0].ticker)
             return
         rows = []
-        for q in found:
-            rows.append([btn(f"{q.ticker} — {q.name}"[:60], f"alert:pick:{q.ticker}")])
+        for a in found:
+            rows.append([btn(f"{a.ticker} — {a.name}"[:60], f"alert:pick:{a.ticker}")])
         rows.append([btn("Назад", "mon:menu")])
         await send(chat_id, f"Нашёл {len(found)} вариант(ов). Выберите нужный:", keyboard(rows))
         return
@@ -705,8 +766,14 @@ async def on_text(chat_id: int, user_id: int, text: str) -> None:
         if value <= 0 or value > 99:
             await send(chat_id, "Порог — от 0.1 до 99%.", monitor_menu())
             return
-        if kind == "pct_movers":
-            await on_movers(chat_id, user_id, state["direction"], value)
+            if kind == "pct_movers":
+                await on_movers(
+                    chat_id,
+                    user_id,
+                    state["direction"],
+                    value,
+                    market=state.get("market", "all"),
+                )
         else:
             await on_alert_save(chat_id, user_id, state["ticker"], state["direction"], value)
         return
@@ -735,22 +802,46 @@ async def handle_callback(chat_id: int, user_id: int, payload: str) -> None:
     if payload == "menu":
         await send(chat_id, "Выберите действие:", main_menu())
     elif payload == "mon:menu":
-        await send(chat_id, "📈 Мониторинг акций Мосбиржи:", monitor_menu())
-    elif payload in ("mon:down", "mon:up"):
-        direction = "down" if payload == "mon:down" else "up"
-        word = "падение" if direction == "down" else "рост"
-        await send(chat_id, f"Порог {word} за сегодня:", threshold_menu(direction))
+        await send(chat_id, "📈 Мониторинг рынка:", monitor_menu())
+    elif payload == "mkt:menu":
+        await send(chat_id, "Выберите рынок:", market_menu())
+    elif len(parts) == 2 and parts[0] == "mkt":
+        market = parts[1]
+        name = markets.MARKET_NAMES.get(market, "Рынок")
+        await send(
+            chat_id,
+            f"{name}: что показывать?",
+            keyboard([
+                [btn("🔻 Падают сегодня", f"mon:{market}:down")],
+                [btn("🔺 Растут сегодня", f"mon:{market}:up")],
+                [btn("Назад", "mkt:menu")],
+            ]),
+        )
     elif len(parts) == 3 and parts[0] == "mon" and parts[1] in ("down", "up"):
-        direction, value = parts[1], parts[2]
+        direction = parts[1]
+        value = parts[2]
         if value == "custom":
-            PENDING[chat_id] = {"kind": "pct_movers", "direction": direction}
+            PENDING[chat_id] = {"kind": "pct_movers", "direction": direction, "market": "all"}
             await send(chat_id, "Введите порог в процентах, например 7 или 12.5")
         else:
             await on_movers(chat_id, user_id, direction, float(value))
+    elif len(parts) == 3 and parts[0] == "mon" and parts[2] in ("down", "up"):
+        market, direction = parts[1], parts[2]
+        word = "падения" if direction == "down" else "роста"
+        await send(chat_id, f"Порог {word} за сутки:", threshold_menu(direction, market))
+    elif len(parts) == 4 and parts[0] == "mon" and parts[2] in ("down", "up"):
+        market, direction, value = parts[1], parts[2], parts[3]
+        if value == "custom":
+            PENDING[chat_id] = {"kind": "pct_movers", "direction": direction, "market": market}
+            await send(chat_id, "Введите порог в процентах, например 7 или 12.5")
+        else:
+            await on_movers(chat_id, user_id, direction, float(value), market=market)
     elif payload == "alert:list":
         await on_alert_list(chat_id, user_id)
     elif payload == "alert:add":
         await on_alert_add(chat_id, user_id)
+    elif len(parts) == 2 and parts[0] == "alertmkt":
+        await on_alert_add(chat_id, user_id, parts[1])
     elif payload == "alert:search":
         PENDING[chat_id] = {"kind": "search"}
         await send(
@@ -770,8 +861,8 @@ async def handle_callback(chat_id: int, user_id: int, payload: str) -> None:
         await on_alert_dir(chat_id, parts[2], parts[3])
     elif parts[0] == "alert" and len(parts) == 4 and parts[1] == "price":
         await on_alert_price(chat_id, parts[2], parts[3])
-    elif parts[0] == "monp" and len(parts) == 4:
-        await on_movers(chat_id, user_id, parts[1], float(parts[2]), int(parts[3]))
+    elif parts[0] == "monp" and len(parts) == 5:
+        await on_movers(chat_id, user_id, parts[2], float(parts[3]), int(parts[4]), market=parts[1])
     elif parts[0] == "alert" and len(parts) == 4 and parts[1] == "custom":
         PENDING[chat_id] = {"kind": "pct_alert", "ticker": parts[2], "direction": parts[3]}
         await send(chat_id, "Введите порог в процентах, например 7 или 12.5")
@@ -1039,20 +1130,20 @@ async def on_show_all(chat_id: int, user_id: int, alert_id: int, page: int) -> N
         await send(chat_id, "Оповещение не найдено.", monitor_menu())
         return
     _, _, _, ticker, direction, threshold, base_price, kind, price_level = alert
-    quotes = await get_quotes()
+    quotes = await get_assets("all")
     if not quotes:
-        await send(chat_id, "Не удалось получить данные Мосбиржи.", monitor_menu())
+        await send(chat_id, "Не удалось получить данные рынка.", monitor_menu())
         return
 
     if kind == "price":
-        q = moex.find(quotes, ticker)
+        q = markets.find(quotes, ticker)
         if not q:
             await send(chat_id, f"{ticker} сейчас нет в списке.", monitor_menu())
             return
         word = "ниже" if direction == "below" else "выше"
         await send(
             chat_id,
-            f"{ticker}: {q.last:.2f} ₽\nУровень: {word} {price_level:.2f} ₽",
+            f"{ticker}: {markets.fmt_price(q)}\nУровень: {word} {price_level:.2f} {q.unit}",
             keyboard([[btn("Назад", "alert:list")]]),
         )
         return
@@ -1066,17 +1157,17 @@ async def on_show_all(chat_id: int, user_id: int, alert_id: int, page: int) -> N
             else f"🔺 Выросли на {abs(threshold):g}% и сильнее от цены настройки"
         )
         items = [
-            f"{moex.fmt_quote(q)}  ({pct:+.2f}% с настройки)"
+            f"{markets.fmt_asset(q)}  ({pct:+.2f}% с настройки)"
             for q, pct in rows
         ]
     else:
-        q = moex.find(quotes, ticker)
+        q = markets.find(quotes, ticker)
         if not q:
             await send(chat_id, f"{ticker} сейчас нет в списке.", monitor_menu())
             return
         pct = since_base_pct(q.last, base_price) if base_price else 0.0
-        head = f"{ticker}: порог {abs(threshold):g}% от {base_price:.2f} ₽" if base_price else ticker
-        items = [f"{moex.fmt_quote(q)}  ({pct:+.2f}% с настройки)"]
+        head = f"{ticker}: порог {abs(threshold):g}% от {base_price:.2f} {q.unit}" if base_price else ticker
+        items = [f"{markets.fmt_asset(q)}  ({pct:+.2f}% с настройки)"]
 
     per_page = 25
     total = len(items)
@@ -1098,7 +1189,7 @@ async def check_alerts() -> None:
     rows = all_alerts(DB)
     if not rows:
         return
-    quote_list = await get_quotes()
+    quote_list = await get_assets("all")
     if not quote_list:
         return
     quotes = {q.ticker: q for q in quote_list}
@@ -1126,7 +1217,7 @@ async def check_alerts() -> None:
             word = "ниже" if direction == "below" else "выше"
             await send(
                 chat_id,
-                f"🔔 {ticker}: {q.last:.2f} ₽ — {word} вашего уровня {price_level:.2f} ₽\n\n{q.name}",
+                f"🔔 {ticker}: {markets.fmt_price(q)} — {word} вашего уровня {price_level:.2f} {q.unit}\n\n{q.name}",
             )
             mark_alert_sent(DB, alert_id)
             deactivate_alert(DB, alert_id)
@@ -1152,9 +1243,9 @@ async def check_alerts() -> None:
             if not fresh:
                 continue
             verb = "упали" if direction == "down" else "выросли"
-            word = plural(len(fresh), "бумага", "бумаги", "бумаг")
+            word = plural(len(fresh), "инструмент", "инструмента", "инструментов")
             lines = [f"🔔 {len(fresh)} {word} {verb} на {abs(threshold):g}% и сильнее от цены настройки:", ""]
-            lines += [f"{moex.fmt_quote(q)}  ({pct:+.2f}% с настройки)" for q, pct in fresh[:7]]
+            lines += [f"{markets.fmt_asset(q)}  ({pct:+.2f}% с настройки)" for q, pct in fresh[:7]]
             extra = len(fresh) - 7
             if extra > 0:
                 lines.append(f"…и ещё {extra}")
@@ -1188,11 +1279,11 @@ async def check_alerts() -> None:
                 pass
         if not any_active_access(DB, user_id):
             continue
-        word = "упала" if direction == "down" else "выросла"
+        word = "упал" if direction == "down" else "вырос"
         await send(
             chat_id,
-            f"🔔 {ticker} {word} на {abs(pct):.2f}% с момента настройки — {q.last:.2f} ₽\n"
-            f"Было: {base:.2f} ₽ · Ваш порог: {threshold:g}%\n\n{q.name}",
+            f"🔔 {ticker} {word} на {abs(pct):.2f}% с момента настройки — {markets.fmt_price(q)}\n"
+            f"Было: {base:.2f} {q.unit} · Ваш порог: {threshold:g}%\n\n{q.name}",
         )
         mark_alert_sent(DB, alert_id)
         deactivate_alert(DB, alert_id)
