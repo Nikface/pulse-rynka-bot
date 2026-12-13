@@ -73,6 +73,7 @@ PRICE_30D = int(os.getenv("PRICE_30D", "499"))
 YOOKASSA_SHOP_ID = os.getenv("YOOKASSA_SHOP_ID", "")
 YOOKASSA_SECRET_KEY = os.getenv("YOOKASSA_SECRET_KEY", "")
 YOOKASSA_API = "https://api.yookassa.ru/v3"
+APP_VERSION = "2026-12-13-f276a2a"
 ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID", "")
 
 DB = init_db()
@@ -889,7 +890,7 @@ async def webhook(request: web.Request) -> web.Response:
 
 
 async def health(request: web.Request) -> web.Response:
-    return web.Response(text="ok")
+    return web.Response(text=f"ok {APP_VERSION}")
 
 
 async def yookassa_webhook(request: web.Request) -> web.Response:
