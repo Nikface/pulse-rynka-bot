@@ -124,6 +124,67 @@ def get_order(conn: sqlite3.Connection, order_id: int):
     ).fetchone()
 
 
+def init_payments(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS payments (
+            payment_id TEXT PRIMARY KEY,
+            order_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            chat_id INTEGER NOT NULL,
+            amount_rub INTEGER NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            confirmation_url TEXT,
+            created_at TEXT NOT NULL,
+            paid_at TEXT
+        )
+        """
+    )
+    conn.commit()
+
+
+def save_payment(
+    conn: sqlite3.Connection,
+    payment_id: str,
+    order_id: int,
+    user_id: int,
+    chat_id: int,
+    amount_rub: int,
+    confirmation_url: str | None,
+) -> None:
+    conn.execute(
+        "INSERT OR REPLACE INTO payments "
+        "(payment_id, order_id, user_id, chat_id, amount_rub, status, confirmation_url, created_at) "
+        "VALUES (?, ?, ?, ?, ?, 'pending', ?, ?)",
+        (payment_id, order_id, user_id, chat_id, amount_rub, confirmation_url, datetime.utcnow().isoformat()),
+    )
+    conn.commit()
+
+
+def get_payment(conn: sqlite3.Connection, payment_id: str):
+    return conn.execute(
+        "SELECT payment_id, order_id, user_id, chat_id, amount_rub, status FROM payments WHERE payment_id=?",
+        (payment_id,),
+    ).fetchone()
+
+
+def get_payment_by_order(conn: sqlite3.Connection, order_id: int):
+    return conn.execute(
+        "SELECT payment_id, order_id, user_id, chat_id, amount_rub, status FROM payments "
+        "WHERE order_id=? ORDER BY created_at DESC LIMIT 1",
+        (order_id,),
+    ).fetchone()
+
+
+def set_payment_status(conn: sqlite3.Connection, payment_id: str, status: str) -> None:
+    stamp = datetime.utcnow().isoformat() if status == "succeeded" else None
+    conn.execute(
+        "UPDATE payments SET status=?, paid_at=? WHERE payment_id=?",
+        (status, stamp, payment_id),
+    )
+    conn.commit()
+
+
 def init_alerts(conn: sqlite3.Connection) -> None:
     conn.execute(
         """

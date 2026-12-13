@@ -22,6 +22,8 @@ from monetization import (
     get_alert,
     get_baselines,
     get_order,
+    get_payment,
+    get_payment_by_order,
     get_request,
     latest_request_by_user,
     grant_access,
@@ -29,6 +31,7 @@ from monetization import (
     init_alert_hits,
     init_alerts,
     init_db,
+    init_payments,
     init_requests,
     list_alerts,
     list_requests,
@@ -39,8 +42,10 @@ from monetization import (
     recent_hits,
     record_trial,
     register_user,
+    save_payment,
     save_request,
     set_baselines,
+    set_payment_status,
     trial_used,
 )
 
@@ -65,13 +70,16 @@ PORT = int(_PLATFORM_PORT or os.getenv("PORT", "8080"))
 PRICE_3D = int(os.getenv("PRICE_3D", "99"))
 PRICE_7D = int(os.getenv("PRICE_7D", "199"))
 PRICE_30D = int(os.getenv("PRICE_30D", "499"))
-PAYMENT_URL = os.getenv("PAYMENT_URL", "https://example.com/pay")
+YOOKASSA_SHOP_ID = os.getenv("YOOKASSA_SHOP_ID", "")
+YOOKASSA_SECRET_KEY = os.getenv("YOOKASSA_SECRET_KEY", "")
+YOOKASSA_API = "https://api.yookassa.ru/v3"
 ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID", "")
 
 DB = init_db()
 init_alerts(DB)
 init_requests(DB)
 init_alert_hits(DB)
+init_payments(DB)
 
 SSL_CTX = ssl.create_default_context()
 SSL_CTX.check_hostname = False
@@ -469,14 +477,104 @@ async def on_trial(chat_id: int, user_id: int) -> None:
     )
 
 
+async def yookassa_request(
+    method: str,
+    path: str,
+    payload: dict | None = None,
+    idempotence: str | None = None,
+) -> dict | None:
+    if not YOOKASSA_SHOP_ID or not YOOKASSA_SECRET_KEY:
+        log.error("YooKassa: не заданы YOOKASSA_SHOP_ID / YOOKASSA_SECRET_KEY")
+        return None
+    headers = {"Content-Type": "application/json"}
+    if idempotence:
+        headers["Idempotence-Key"] = idempotence
+    auth = aiohttp.BasicAuth(YOOKASSA_SHOP_ID, YOOKASSA_SECRET_KEY)
+    async with aiohttp.ClientSession(auth=auth) as session:
+        try:
+            async with session.request(
+                method,
+                YOOKASSA_API + path,
+                json=payload,
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=30),
+            ) as resp:
+                data = await resp.json(content_type=None)
+                if resp.status >= 400:
+                    log.error("YooKassa %s %s -> %s %s", method, path, resp.status, data)
+                    return None
+                return data
+        except Exception as e:
+            log.error("YooKassa %s %s error: %s", method, path, e)
+            return None
+
+
+async def create_yookassa_payment(
+    chat_id: int,
+    user_id: int,
+    order_id: int,
+    plan_name: str,
+    amount_rub: int,
+) -> str | None:
+    body = {
+        "amount": {"value": f"{amount_rub}.00", "currency": "RUB"},
+        "capture": True,
+        "confirmation": {
+            "type": "redirect",
+            "return_url": f"{PUBLIC_URL}/paid" if PUBLIC_URL else "https://bothost.tech/paid",
+        },
+        "description": f"Пульс Рынка — доступ {plan_name}",
+        "metadata": {"order_id": str(order_id), "user_id": str(user_id), "chat_id": str(chat_id)},
+    }
+    data = await yookassa_request("POST", "/payments", body, idempotence=f"order-{order_id}")
+    if not data:
+        return None
+    payment_id = data.get("id")
+    url = (data.get("confirmation") or {}).get("confirmation_url")
+    if not payment_id:
+        return None
+    save_payment(DB, payment_id, order_id, user_id, chat_id, amount_rub, url)
+    return url
+
+
+def activate_payment(payment_id: str) -> tuple[int, int, str] | None:
+    row = get_payment(DB, payment_id)
+    if not row:
+        log.error("activate_payment: платёж %s не найден", payment_id)
+        return None
+    _, order_id, user_id, chat_id, amount_rub, status = row
+    if status == "succeeded":
+        return None
+    order = get_order(DB, order_id)
+    if not order:
+        log.error("activate_payment: заказ %s не найден", order_id)
+        return None
+    if order[1] != user_id or order[3] != amount_rub:
+        log.error("activate_payment: заказ %s не совпадает с платежом %s", order_id, payment_id)
+        return None
+    plan_name = order[2]
+    days = DAYS_BY_PLAN.get(plan_name, 30)
+    set_payment_status(DB, payment_id, "succeeded")
+    mark_paid(DB, order_id)
+    grant_access(DB, user_id, plan_name, days)
+    return user_id, chat_id, plan_name
+
+
 async def on_plan(chat_id: int, user_id: int, key: str) -> None:
     name, amount, days = PLANS[key]
     order_id = create_order(DB, user_id, name, amount)
-    link = f"{PAYMENT_URL}?order={order_id}&amount={amount}"
+    url = await create_yookassa_payment(chat_id, user_id, order_id, name, amount)
+    if not url:
+        await send(
+            chat_id,
+            "Оплата временно недоступна. Попробуйте позже или напишите через «Задать вопрос».",
+            keyboard([[btn("Назад", "buy")]]),
+        )
+        return
     await send(
         chat_id,
         f"Заказ #{order_id}\nТариф: {name}\nСумма: {amount} ₽\n\n"
-        f"Оплатить: {link}\n\nПосле оплаты нажмите «Я оплатил».",
+        f"Оплатить: {url}\n\nПосле оплаты нажмите «Я оплатил».",
         keyboard([[btn("Я оплатил", f"check:{order_id}")], [btn("Назад", "buy")]]),
     )
 
@@ -492,12 +590,38 @@ async def on_check(chat_id: int, user_id: int, order_id: int) -> None:
     if order[4] == "paid":
         await send(chat_id, "Этот заказ уже оплачен.", main_menu())
         return
-    plan_name = order[2]
-    days = DAYS_BY_PLAN.get(plan_name, 30)
-    mark_paid(DB, order_id)
-    grant_access(DB, user_id, plan_name, days)
-    period = "навсегда" if days is None else f"на {days} дней"
-    await send(chat_id, f"✅ Оплата получена. Доступ открыт {period}.", main_menu())
+    row = get_payment_by_order(DB, order_id)
+    if not row:
+        await send(
+            chat_id,
+            "Платёж по этому заказу не найден. Выберите тариф заново.",
+            keyboard([[btn("Купить доступ", "buy")]]),
+        )
+        return
+    payment_id = row[0]
+    data = await yookassa_request("GET", f"/payments/{payment_id}")
+    state = (data or {}).get("status")
+    if state == "succeeded":
+        activated = activate_payment(payment_id)
+        if activated:
+            plan_name = order[2]
+            days = DAYS_BY_PLAN.get(plan_name, 30)
+            await send(chat_id, f"✅ Оплата получена. Доступ открыт на {days} дней.", main_menu())
+        else:
+            await send(chat_id, "Этот заказ уже оплачен.", main_menu())
+        return
+    if state == "canceled":
+        await send(
+            chat_id,
+            "Платёж отменён или не прошёл. Можно попробовать ещё раз.",
+            keyboard([[btn("Купить доступ", "buy")]]),
+        )
+        return
+    await send(
+        chat_id,
+        "Оплата ещё не поступила. Если вы только что заплатили, подождите минуту и нажмите «Я оплатил» снова.",
+        keyboard([[btn("Я оплатил", f"check:{order_id}")], [btn("Назад", "buy")]]),
+    )
 
 
 async def on_ask(chat_id: int) -> None:
@@ -768,6 +892,67 @@ async def health(request: web.Request) -> web.Response:
     return web.Response(text="ok")
 
 
+async def yookassa_webhook(request: web.Request) -> web.Response:
+    try:
+        update = await request.json()
+    except Exception:
+        return web.Response(text="bad json", status=400)
+    log.info("YooKassa %s", json.dumps(update, ensure_ascii=False)[:500])
+    event = update.get("event")
+    obj = update.get("object") or {}
+    payment_id = obj.get("id")
+    if not payment_id:
+        return web.Response(text="OK")
+    if event == "payment.succeeded":
+        data = await yookassa_request("GET", f"/payments/{payment_id}")
+        if not data or data.get("status") != "succeeded":
+            log.warning("YooKassa: событие %s не подтверждено API", payment_id)
+            return web.Response(text="OK")
+        row = get_payment(DB, payment_id)
+        amount_value = (data.get("amount") or {}).get("value")
+        try:
+            paid_amount = float(amount_value)
+        except (TypeError, ValueError):
+            paid_amount = -1.0
+        if not row or paid_amount != float(row[4]):
+            log.warning("YooKassa: сумма платежа %s не совпадает с заказом", payment_id)
+            return web.Response(text="OK")
+        activated = activate_payment(payment_id)
+        if activated:
+            user_id, chat_id, plan_name = activated
+            days = DAYS_BY_PLAN.get(plan_name, 30)
+            await send(
+                chat_id,
+                f"✅ Оплата получена. Доступ к «Пульс Рынка» открыт на {days} дней.",
+                main_menu(),
+            )
+        else:
+            log.warning("YooKassa: платёж %s уже обработан или не найден", payment_id)
+    elif event == "payment.canceled":
+        set_payment_status(DB, payment_id, "canceled")
+    return web.Response(text="OK")
+
+
+async def paid_page(request: web.Request) -> web.Response:
+    html = (
+        "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+        "<title>Оплата принята</title></head>"
+        "<body style=\"margin:0;font-family:-apple-system,Segoe UI,Roboto,sans-serif;"
+        "background:#0f172a;color:#e2e8f0;display:flex;align-items:center;"
+        "justify-content:center;min-height:100vh\">"
+        "<div style=\"max-width:420px;padding:32px;text-align:center\">"
+        "<h1 style=\"font-size:24px;margin:0 0 16px\">Спасибо за оплату</h1>"
+        "<p style=\"line-height:1.5;margin:0 0 24px\">Платёж принят. "
+        "Вернитесь в мессенджер MAX — доступ откроется автоматически "
+        "после подтверждения от ЮKassa.</p>"
+        "<p style=\"line-height:1.5;margin:0;opacity:.7\">Если доступ не появился "
+        "через минуту, нажмите в боте «Я оплатил».</p>"
+        "</div></body></html>"
+    )
+    return web.Response(text=html, content_type="text/html")
+
+
 def trading_time() -> bool:
     """Проверяем всегда: у Мосбиржи есть вечерняя сессия, а застывшие цены
     сами по себе новых срабатываний не создают."""
@@ -1009,6 +1194,8 @@ def main() -> None:
     app = web.Application()
     app.router.add_get("/webhook", health)
     app.router.add_post("/webhook", webhook)
+    app.router.add_post("/yookassa", yookassa_webhook)
+    app.router.add_get("/paid", paid_page)
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)
     log.info(
