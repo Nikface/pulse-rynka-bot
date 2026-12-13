@@ -905,6 +905,7 @@ async def diag_page(request: web.Request) -> web.Response:
         "yookassa_account": (data or {}).get("account_id"),
         "yookassa_test": (data or {}).get("test"),
         "yookassa_status": (data or {}).get("status"),
+        "yookassa_is_payout_key": bool((data or {}).get("payout_balance")),
     }
     return web.json_response(info, dumps=lambda o: json.dumps(o, ensure_ascii=False))
 
