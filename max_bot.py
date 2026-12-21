@@ -20,6 +20,7 @@ from monetization import (
     deactivate_alert,
     delete_alert,
     delete_all_alerts,
+    expiring_access,
     get_alert,
     get_baselines,
     get_order,
@@ -36,6 +37,7 @@ from monetization import (
     init_requests,
     list_alerts,
     list_requests,
+    mark_access_notified,
     mark_alert_sent,
     mark_hit,
     mark_paid,
@@ -74,7 +76,7 @@ PRICE_30D = int(os.getenv("PRICE_30D", "499"))
 YOOKASSA_SHOP_ID = os.getenv("YOOKASSA_SHOP_ID", "")
 YOOKASSA_SECRET_KEY = os.getenv("YOOKASSA_SECRET_KEY", "")
 YOOKASSA_API = "https://api.yookassa.ru/v3"
-APP_VERSION = "2026-12-21-days"
+APP_VERSION = "2026-12-21-renew"
 ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID", "")
 
 DB = init_db()
@@ -530,7 +532,7 @@ async def on_trial(chat_id: int, user_id: int) -> None:
         )
         return
     record_trial(DB, user_id)
-    grant_access(DB, user_id, "3 дня", 3)
+    grant_access(DB, user_id, "3 дня", 3, chat_id=chat_id)
     await send(
         chat_id,
         "🎁 Пробный доступ на 3 дня активирован.\n"
@@ -618,7 +620,7 @@ def activate_payment(payment_id: str) -> tuple[int, int, str] | None:
     days = DAYS_BY_PLAN.get(plan_name, 30)
     set_payment_status(DB, payment_id, "succeeded")
     mark_paid(DB, order_id)
-    grant_access(DB, user_id, plan_name, days)
+    grant_access(DB, user_id, plan_name, days, chat_id=chat_id)
     return user_id, chat_id, plan_name
 
 
@@ -1072,12 +1074,33 @@ def trading_time() -> bool:
     return True
 
 
+async def notify_expiring() -> None:
+    rows = expiring_access(DB)
+    for user_id, plan, expires, chat_id in rows:
+        if not chat_id:
+            row = DB.execute(
+                "SELECT chat_id FROM payments WHERE user_id=? ORDER BY created_at DESC LIMIT 1",
+                (user_id,),
+            ).fetchone()
+            chat_id = row[0] if row else None
+        if not chat_id:
+            continue
+        mark_access_notified(DB, user_id, plan, expires)
+        await send(
+            chat_id,
+            f"⏳ Доступ к «Пульс Рынка» (тариф «{plan}») закончится через сутки.\n"
+            "Продлить можно в разделе «Купить доступ».",
+            keyboard([[btn("Купить доступ", "buy")], [btn("В меню", "menu")]]),
+        )
+
+
 async def alerts_loop(app: web.Application) -> None:
     await asyncio.sleep(10)
     while True:
         try:
             if trading_time():
                 await check_alerts()
+            await notify_expiring()
         except Exception as e:
             log.exception("alerts loop: %s", e)
         await asyncio.sleep(60)
@@ -1132,6 +1155,14 @@ async def on_show_all(chat_id: int, user_id: int, alert_id: int, page: int) -> N
     alert = get_alert(DB, alert_id)
     if not alert or alert[1] != user_id:
         await send(chat_id, "Оповещение не найдено.", monitor_menu())
+        return
+    if not any_active_access(DB, user_id):
+        await send(
+            chat_id,
+            "Полный список доступен по подписке.\n"
+            f"Тарифы: 3 дня — {PRICE_3D} ₽, 7 дней — {PRICE_7D} ₽, 30 дней — {PRICE_30D} ₽.",
+            keyboard([[btn("Купить доступ", "buy")]]),
+        )
         return
     _, _, _, ticker, direction, threshold, base_price, kind, price_level = alert
     quotes = await get_assets("all")

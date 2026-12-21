@@ -52,6 +52,11 @@ def init_db() -> sqlite3.Connection:
         )
         """
     )
+    for ddl in ("chat_id INTEGER", "notified_for TEXT"):
+        try:
+            conn.execute(f"ALTER TABLE access ADD COLUMN {ddl}")
+        except sqlite3.OperationalError:
+            pass
     conn.commit()
     return conn
 
@@ -78,14 +83,74 @@ def mark_paid(conn: sqlite3.Connection, order_id: int) -> None:
     conn.commit()
 
 
-def grant_access(conn: sqlite3.Connection, user_id: int, plan: str, days: int | None) -> None:
+def grant_access(
+    conn: sqlite3.Connection,
+    user_id: int,
+    plan: str,
+    days: int | None,
+    chat_id: int | None = None,
+) -> None:
     if days is None:
         expires = None
     else:
-        expires = (datetime.utcnow() + timedelta(days=days)).isoformat()
+        now = datetime.utcnow()
+        base = now
+        forever = False
+        for (exp,) in conn.execute("SELECT expires_at FROM access WHERE user_id=?", (user_id,)).fetchall():
+            if exp is None:
+                forever = True
+                break
+            try:
+                dt = datetime.fromisoformat(exp)
+            except ValueError:
+                continue
+            if dt > base:
+                base = dt
+        expires = None if forever else (base + timedelta(days=days)).isoformat()
+    if chat_id is None:
+        row = conn.execute(
+            "SELECT chat_id FROM access WHERE user_id=? AND chat_id IS NOT NULL LIMIT 1", (user_id,)
+        ).fetchone()
+        if row:
+            chat_id = row[0]
+        else:
+            try:
+                row = conn.execute(
+                    "SELECT chat_id FROM payments WHERE user_id=? ORDER BY created_at DESC LIMIT 1",
+                    (user_id,),
+                ).fetchone()
+                if row:
+                    chat_id = row[0]
+            except sqlite3.OperationalError:
+                pass
     conn.execute(
-        "INSERT OR REPLACE INTO access (user_id, plan, expires_at) VALUES (?, ?, ?)",
-        (user_id, plan, expires),
+        "INSERT OR REPLACE INTO access (user_id, plan, expires_at, chat_id, notified_for) VALUES (?, ?, ?, ?, NULL)",
+        (user_id, plan, expires, chat_id),
+    )
+    conn.commit()
+
+
+def expiring_access(conn: sqlite3.Connection, within_hours: int = 24) -> list[tuple]:
+    now = datetime.utcnow()
+    limit = now + timedelta(hours=within_hours)
+    out = []
+    rows = conn.execute(
+        "SELECT user_id, plan, expires_at, chat_id, notified_for FROM access WHERE expires_at IS NOT NULL"
+    ).fetchall()
+    for user_id, plan, expires, chat_id, notified_for in rows:
+        try:
+            dt = datetime.fromisoformat(expires)
+        except ValueError:
+            continue
+        if now < dt <= limit and notified_for != expires:
+            out.append((user_id, plan, expires, chat_id))
+    return out
+
+
+def mark_access_notified(conn: sqlite3.Connection, user_id: int, plan: str, expires_at: str) -> None:
+    conn.execute(
+        "UPDATE access SET notified_for=? WHERE user_id=? AND plan=?",
+        (expires_at, user_id, plan),
     )
     conn.commit()
 
