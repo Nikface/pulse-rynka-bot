@@ -12,9 +12,11 @@ from dotenv import load_dotenv
 import markets
 import moex
 from monetization import (
+    active_user_ids,
     add_alert,
     all_alerts,
     any_active_access,
+    count_users,
     count_closed_requests,
     create_order,
     deactivate_alert,
@@ -37,6 +39,7 @@ from monetization import (
     init_requests,
     list_alerts,
     list_requests,
+    list_users,
     mark_access_notified,
     mark_alert_sent,
     mark_hit,
@@ -76,7 +79,7 @@ PRICE_30D = int(os.getenv("PRICE_30D", "499"))
 YOOKASSA_SHOP_ID = os.getenv("YOOKASSA_SHOP_ID", "")
 YOOKASSA_SECRET_KEY = os.getenv("YOOKASSA_SECRET_KEY", "")
 YOOKASSA_API = "https://api.yookassa.ru/v3"
-APP_VERSION = "2026-12-21-renew"
+APP_VERSION = "2026-12-21-users"
 ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID", "")
 
 DB = init_db()
@@ -688,6 +691,28 @@ async def on_check(chat_id: int, user_id: int, order_id: int) -> None:
     )
 
 
+async def on_admin_users(chat_id: int, show_all: bool = False) -> None:
+    total = count_users(DB)
+    if not total:
+        await send(chat_id, "Пользователей пока нет.")
+        return
+    rows = list_users(DB, None if show_all else 30)
+    active = active_user_ids(DB)
+    lines = [f"👥 Пользователей: {total} · с активным доступом: {len(active)}", ""]
+    for user_id, username, first_name, created_at in rows:
+        name = (first_name or "—").strip()
+        uname = f" @{username}" if username else ""
+        mark = "✅" if user_id in active else "•"
+        lines.append(f"{mark} {user_id} · {name}{uname} · {fmt_msk(created_at)}")
+    if not show_all and total > len(rows):
+        lines.append("")
+        lines.append(f"Показаны последние {len(rows)}. Все: /users all")
+    text = "\n".join(lines)
+    while text:
+        chunk, text = text[:3500], text[3500:]
+        await send(chat_id, chunk)
+
+
 async def on_ask(chat_id: int) -> None:
     PENDING[chat_id] = {"kind": "question"}
     await send(chat_id, "Напишите ваш вопрос одним сообщением.", keyboard([[btn("Назад", "menu")]]))
@@ -909,6 +934,10 @@ async def handle_update(update: dict) -> None:
                 cid,
                 f"chat_id: {cid}\nuser_id: {uid}\nтип чата: {chat_type}",
             )
+        elif text.lower() in ("/users", "users", "/пользователи") and str(cid) == ADMIN_CHAT_ID:
+            await on_admin_users(cid, show_all=False)
+        elif text.lower() in ("/users all", "users all", "/пользователи все") and str(cid) == ADMIN_CHAT_ID:
+            await on_admin_users(cid, show_all=True)
         elif text.lower() in ("/requests", "requests", "/заявки") and str(cid) == ADMIN_CHAT_ID:
             rows = list_requests(DB, 10, only_open=True)
             closed = count_closed_requests(DB)

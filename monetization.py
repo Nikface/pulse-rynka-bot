@@ -167,6 +167,32 @@ def has_active_access(conn: sqlite3.Connection, user_id: int, plan: str) -> bool
     return datetime.fromisoformat(expires) > datetime.utcnow()
 
 
+def count_users(conn: sqlite3.Connection) -> int:
+    return conn.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+
+
+def list_users(conn: sqlite3.Connection, limit: int | None = 30) -> list[tuple]:
+    sql = "SELECT user_id, username, first_name, created_at FROM users ORDER BY created_at DESC"
+    if limit is not None:
+        sql += f" LIMIT {int(limit)}"
+    return conn.execute(sql).fetchall()
+
+
+def active_user_ids(conn: sqlite3.Connection) -> set[int]:
+    now = datetime.utcnow()
+    out: set[int] = set()
+    for user_id, expires_at in conn.execute("SELECT user_id, expires_at FROM access").fetchall():
+        if expires_at is None:
+            out.add(user_id)
+            continue
+        try:
+            if datetime.fromisoformat(expires_at) > now:
+                out.add(user_id)
+        except ValueError:
+            continue
+    return out
+
+
 def any_active_access(conn: sqlite3.Connection, user_id: int) -> bool:
     rows = conn.execute("SELECT expires_at FROM access WHERE user_id=?", (user_id,)).fetchall()
     now = datetime.utcnow()
