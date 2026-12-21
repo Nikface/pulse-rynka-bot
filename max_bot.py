@@ -74,7 +74,7 @@ PRICE_30D = int(os.getenv("PRICE_30D", "499"))
 YOOKASSA_SHOP_ID = os.getenv("YOOKASSA_SHOP_ID", "")
 YOOKASSA_SECRET_KEY = os.getenv("YOOKASSA_SECRET_KEY", "")
 YOOKASSA_API = "https://api.yookassa.ru/v3"
-APP_VERSION = "2026-12-13-markets"
+APP_VERSION = "2026-12-21-days"
 ADMIN_CHAT_ID = os.getenv("ADMIN_CHAT_ID", "")
 
 DB = init_db()
@@ -668,7 +668,7 @@ async def on_check(chat_id: int, user_id: int, order_id: int) -> None:
         if activated:
             plan_name = order[2]
             days = DAYS_BY_PLAN.get(plan_name, 30)
-            await send(chat_id, f"✅ Оплата получена. Доступ открыт на {days} дней.", main_menu())
+            await send(chat_id, f"✅ Оплата получена. Доступ открыт на {days} {days_word(days)}.", main_menu())
         else:
             await send(chat_id, "Этот заказ уже оплачен.", main_menu())
         return
@@ -1036,7 +1036,7 @@ async def yookassa_webhook(request: web.Request) -> web.Response:
             days = DAYS_BY_PLAN.get(plan_name, 30)
             await send(
                 chat_id,
-                f"✅ Оплата получена. Доступ к «Пульс Рынка» открыт на {days} дней.",
+                f"✅ Оплата получена. Доступ к «Пульс Рынка» открыт на {days} {days_word(days)}.",
                 main_menu(),
             )
         else:
@@ -1103,6 +1103,10 @@ def plural(n: int, one: str, few: str, many: str) -> str:
     if 2 <= n10 <= 4 and not 12 <= n100 <= 14:
         return few
     return many
+
+
+def days_word(n: int) -> str:
+    return plural(n, "день", "дня", "дней")
 
 
 def since_base_pct(price: float, base: float) -> float:
